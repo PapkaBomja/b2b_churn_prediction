@@ -7,7 +7,7 @@
 
 Структура должна быть такой: `data/raw/ваши_файлы.csv`
 
-<img width="1708" height="902" alt="image" src="https://github.com/user-attachments/assets/c118f029-ff6f-4d9b-8b2f-85138b069f3c" />
+<img width="1703" height="935" alt="image" src="https://github.com/user-attachments/assets/4a9f3c32-2dda-4bfd-b938-65034c9a83cb" />
 
 
 # Описание данных
