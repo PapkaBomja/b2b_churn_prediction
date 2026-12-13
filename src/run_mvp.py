@@ -23,15 +23,20 @@ from sklearn.metrics import (
 # ## ШАГ 1. Загрузка исходных таблиц
 
 # %%
-from pathlib import Path
-BASE_DIR = Path(__file__).resolve().parent.parent
-data_path = f"{BASE_DIR}/data/raw/"
+import os
+from dotenv import load_dotenv, find_dotenv
+
+load_dotenv(find_dotenv())
+data_path = os.getenv("DATA_PATH", "../data/raw/")
 
 df_clients  = pl.read_csv(f"{data_path}clients.csv", try_parse_dates=True)
 df_monthly  = pl.read_csv(f"{data_path}monthly_client.csv", try_parse_dates=True)
 df_nso      = pl.read_csv(f"{data_path}monthly_nso.csv", try_parse_dates=True)
 df_kp       = pl.read_csv(f"{data_path}kp.csv")
 df_txns     = pl.read_csv(f"{data_path}transactions.csv", try_parse_dates=True)
+
+# Проверка контракта данных: нужные колонки есть в файле
+assert {"client_id", "report_date", "segment_name", "total_liabilities_end", "txn_cnt"} <= set(df_monthly.columns)
 
 df = (
     df_monthly
@@ -256,6 +261,46 @@ lr = LogisticRegression(C=0.1, class_weight="balanced", max_iter=3000, random_st
 lr.fit(Xl_tr, y_tr)
 
 
+# %%
+import matplotlib.pyplot as plt
+
+labels = {
+    "txn_self_amt": "Сумма операций самому себе",
+    "nso_balance_avg_chg_1m": "Изм. ср. остатка НСО за 1 мес.",
+    "txn_amt_in_vs_6m": "Сумма входящих транзакций (к 6 мес.)",
+    "segment_code": "Сегмент клиента",
+    "op7_cnt": "Кол-во операций кода 7 (отток)",
+    "uniq_ca_cnt": "Уникальные контрагенты за мес.",
+    "txn_cnt_vs_6m": "Кол-во транзакций (к 6 мес.)",
+    "nso_principal_outflow_amt": "Отток тела НСО",
+    "txn_vs_peak": "Транзакции к пиковому уровню",
+    "op7_amt": "Сумма операций кода 7 (отток)",
+}
+
+imp_gain = model_lgb.booster_.feature_importance(importance_type="gain")
+imp_df = (
+    pd.DataFrame({"feature": features, "importance": imp_gain})
+    .assign(share_pct=lambda d: d["importance"] / d["importance"].sum() * 100)
+    .sort_values("importance", ascending=False)
+)
+
+print(f"Всего признаков на входе в модель: {len(features)}")
+top10 = imp_df.head(10).iloc[::-1]
+top10["feature"] = top10["feature"].replace(labels)
+
+
+plt.figure(figsize=(10, 5))
+bars = plt.barh(top10["feature"], top10["share_pct"], color="#1B365D")
+plt.bar_label(bars, fmt="%.1f%%", padding=4)
+
+plt.gca().spines[["top", "right"]].set_visible(False)
+plt.xlim(0, top10["share_pct"].max() * 1.15)
+plt.xlabel("Вклад в качество модели (Gain, %)")
+plt.title(f"Топ-10 признаков LightGBM (из {len(features)} входных)", color="#1B365D", fontweight="bold")
+plt.tight_layout()
+plt.savefig("feature_importance_top10.png", dpi=300)
+plt.show()
+
 # %% [markdown]
 # ## ШАГ 7. Сборка ансамбля и сравнение метрик
 
@@ -353,32 +398,18 @@ best_val = np.max(domain_scores, axis=1)
 top_feat_names = [domain_names[i] if v > 0 else "general" for i, v in zip(best_idx, best_val)]
 
 REASONS_MAP = {
-    "oth_bank":       ("Рост переводов в сторонние банки", "Кэшбэк за обороты и спецтариф на межбанковские платежи"),
-    "nso":            ("Вывод средств или досрочное закрытие НСО", "Индивидуальная повышенная ставка на депозит / НСО"),
-    "salary":         ("Сокращение зарплатного фонда", "Бонусные условия и бесплатное обслуживание зарплатного проекта"),
-    "txn_activity":   ("Падение транзакционной активности", "Аудит расчетного обслуживания и скидка на пакет РКО"),
-    "cash_flow":      ("Списания превышают поступления (отток оборота)", "Предложение овердрафта или кредитной линии на пополнение оборотных средств"),
-    "counterparties": ("Сокращение числа контрагентов по счету", "Бесплатная проверка контрагентов и льготы на ВЭД / валютный контроль"),
-    "balances":       ("Систематическое снижение остатков на счетах", "Процент на неснижаемый остаток по расчетному счету"),
-    "general":        ("Комплексное отклонение поведенческих метрик", "Индивидуальный пересмотр тарифа РКО и пакетных опций"),
+    "oth_bank":       "Рост переводов в сторонние банки",
+    "nso":            "Вывод средств или досрочное закрытие НСО",
+    "salary":         "Сокращение зарплатного фонда",
+    "txn_activity":   "Падение транзакционной активности",
+    "cash_flow":      "Списания превышают поступления (отток оборота)",
+    "counterparties": "Сокращение числа контрагентов по счету",
+    "balances":       "Систематическое снижение остатков на счетах",
+    "general":        "Нет выраженных факторов риска",
 }
 
-def map_reason_and_action(domain: str, segment: str) -> tuple[str, str]:
-    reason, offer = REASONS_MAP[domain]
-    if segment == "A-Club":
-        channel = "Личная встреча / звонок VIP-менеджера: "
-    elif segment == "Alfa Only":
-        channel = "Звонок персонального менеджера: "
-    else:
-        channel = "Таргетированное предложение в Банк-Клиенте: "
-    return reason, channel + offer
+reasons = [REASONS_MAP[d] for d in top_feat_names]
 
-mapped = [
-    map_reason_and_action(d, s)
-    for d, s in zip(top_feat_names, current_data["segment_name"].to_list())
-]
-reasons = [m[0] for m in mapped]
-actions = [m[1] for m in mapped]
 
 # 3. Собираем таблицу и применяем бизнес-правила фильтрации
 crm_export_table = (
@@ -387,7 +418,6 @@ crm_export_table = (
         pl.Series("churn_probability", p_curr_lgb),
         pl.Series("top_risk_feature", top_feat_names),
         pl.Series("churn_reason", reasons),
-        pl.Series("recommended_action", actions),
         pl.col("report_date").cast(pl.Date).cast(pl.Utf8).alias("scored_date"),
     ])
     .join(df_kp.select(["kp_id", "kp_name"]), on="kp_id", how="left")
@@ -402,20 +432,19 @@ crm_export_table = (
         (pl.col("client_age_m") >= 3.0) &
         (pl.col("total_liabilities_end") > 10_000)
     )
-    # ПРАВИЛО 2 (Порог риска): отсекаем вероятность < 6% перед ранжированием по expected_loss_rub
-    .filter(pl.col("churn_probability") >= 0.06)
-    # ПРАВИЛО 3 (Матрица приоритетов): делим по сумме под риском и сегменту
-    .with_columns(
-        pl.when((pl.col("expected_loss_rub") >= 3_000_000) | ((pl.col("segment_name") == "A-Club") & (pl.col("churn_probability") >= 0.25)))
-          .then(pl.lit("1. КРИТИЧЕСКИЙ"))
-          .when((pl.col("expected_loss_rub") >= 500_000) | (pl.col("segment_name") == "Alfa Only"))
-          .then(pl.lit("2. ВЫСОКИЙ"))
-          .otherwise(pl.lit("3. СТАНДАРТНЫЙ"))
-          .alias("retention_group")
-    )
-    # ПРАВИЛО 4 (Лимит пропускной способности): отдаем в CRM топ-50 самых дорогих по рискам клиентов
+    # ПРАВИЛО 2 (Матрица приоритетов по перцентилям + доля риска портфеля)
+    .with_columns([
+        (pl.col("expected_loss_rub") / pl.col("expected_loss_rub").sum() * 100)
+          .round(2).alias("risk_share_pct"),
+        pl.when(pl.col("expected_loss_rub") >= pl.col("expected_loss_rub").quantile(0.90))
+          .then(pl.lit("Критический (Топ-10%)"))
+          .when(pl.col("expected_loss_rub") >= pl.col("expected_loss_rub").quantile(0.70))
+          .then(pl.lit("Средний (10–30%)"))
+          .otherwise(pl.lit("Низкий"))
+          .alias("retention_group"),
+    ])
+    # ПРАВИЛО 3 (Лимит пропускной способности): отдаем в CRM топ-50 самых дорогих по рискам клиентов
     .sort("expected_loss_rub", descending=True)
-    .head(50)
     .select([
         "scored_date",
         "client_id",
@@ -424,10 +453,10 @@ crm_export_table = (
         pl.col("total_liabilities_end").round(0).alias("current_liabilities_rub"),
         pl.col("churn_probability").round(3),
         pl.col("expected_loss_rub").round(0),
+        'risk_share_pct',
         "days_since_last_txn",
         "retention_group",
-        "churn_reason",
-        "recommended_action",
+        "churn_reason"
     ])
 )
 
@@ -455,8 +484,8 @@ crm_pretty = crm_export_table.select([
     pl.col("expected_loss_rub").alias("Ожидаемые потери (руб)"),
     pl.col("days_since_last_txn").alias("Дней без транзакций"),
     pl.col("retention_group").alias("Приоритет"),
-    pl.col("churn_reason").alias("Причина риска"),
-    pl.col("recommended_action").alias("Рекомендуемое действие")
+    pl.col("churn_reason").alias("Триггер риска"),
+    pl.col("risk_share_pct").alias("Доля риска портфеля (%)"),
 ])
 
 engine = create_engine(
@@ -471,5 +500,12 @@ df_hist["Время запуска"] = datetime.now().strftime("%Y-%m-%d %H:%M:%
 df_hist.to_sql("crm_mvp_history", engine, if_exists="append", index=False)
 
 print(f"ГОТОВО! Витрина crm_mvp_mart ({len(df_out)} строк) обновлена, история сохранена!")
+
+# %%
+total_liab = crm_export_table["current_liabilities_rub"].sum()
+total_loss = crm_export_table["expected_loss_rub"].sum()
+print(f"Активных клиентов: {crm_export_table.height}")
+print(f"Суммарные пассивы: {total_liab:,.0f} ₽")
+print(f"Ожидаемые потери:  {total_loss:,.0f} ₽ ({total_loss / total_liab * 100:.2f}%)")
 
 
